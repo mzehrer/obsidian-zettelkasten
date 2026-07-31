@@ -31,6 +31,71 @@ var DEFAULT_SETTINGS = {
   autoOpenNote: true,
   inboxTag: "inbox"
 };
+var PATH_SEPARATORS = /[\\/:]/g;
+var WIKILINK_UNSAFE = /[#^|[\]]/g;
+var RESERVED_CHARS = /[*?"<>]/g;
+var CONTROL_CHARS = /[\u0000-\u001f\u007f]/g;
+var MAX_TITLE_LENGTH = 180;
+function sanitizeTitle(raw) {
+  const clean = raw.replace(PATH_SEPARATORS, "-").replace(WIKILINK_UNSAFE, "").replace(RESERVED_CHARS, "").replace(CONTROL_CHARS, "").replace(/\s+/g, " ").trim().slice(0, MAX_TITLE_LENGTH).replace(/^\.+/, "").replace(/\.+$/, "").trim();
+  return /[^\s.-]/.test(clean) ? clean : "";
+}
+function titleHint(raw) {
+  if (!raw.trim())
+    return null;
+  const clean = sanitizeTitle(raw);
+  if (!clean) {
+    return { text: "This title contains no characters usable in a file name.", isError: true };
+  }
+  if (clean !== raw.trim()) {
+    return { text: `Will be saved as: ${clean}`, isError: false };
+  }
+  return null;
+}
+function sanitizeFolderPath(raw) {
+  const segments = raw.replace(/\\/g, "/").split("/").map((segment) => sanitizeTitle(segment)).filter((segment) => segment.length > 0);
+  return segments.join("/");
+}
+function yamlQuote(value) {
+  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+function sanitizeTag(raw) {
+  return raw.trim().replace(/^#+/, "").replace(/\s+/g, "-").replace(/[^\p{L}\p{N}_/-]/gu, "").replace(/^[/-]+/, "").replace(/[/-]+$/, "");
+}
+var TitleField = class {
+  constructor(hintEl) {
+    this.hintEl = hintEl;
+    this.raw = "";
+    this.submitBtn = null;
+    hintEl.addClass("zk-validation");
+  }
+  /** Sanitized title, or "" when the input is unusable. */
+  get value() {
+    return sanitizeTitle(this.raw);
+  }
+  get isValid() {
+    return this.value.length > 0;
+  }
+  setRaw(raw) {
+    this.raw = raw;
+    this.refresh();
+  }
+  bindSubmit(btn) {
+    this.submitBtn = btn;
+    this.refresh();
+  }
+  /** Notice text explaining why submission was refused. */
+  invalidReason() {
+    return this.raw.trim() ? "The title contains no characters usable in a file name." : "A title is required.";
+  }
+  refresh() {
+    var _a;
+    const hint = titleHint(this.raw);
+    this.hintEl.setText(hint ? hint.text : "");
+    this.hintEl.toggleClass("zk-validation-error", (hint == null ? void 0 : hint.isError) === true);
+    (_a = this.submitBtn) == null ? void 0 : _a.setDisabled(!this.isValid);
+  }
+};
 var INBOX_VIEW_TYPE = "zettelkasten-inbox";
 var InboxView = class extends import_obsidian.ItemView {
   constructor(leaf, plugin) {
@@ -57,8 +122,9 @@ var InboxView = class extends import_obsidian.ItemView {
     header.createEl("h2", { text: "Inbox" });
     const refreshBtn = header.createEl("button", { text: "\u21BB Refresh", cls: "zk-btn-secondary" });
     refreshBtn.addEventListener("click", () => this.render());
+    const fleetingFolder = this.plugin.folderPath("fleetingFolder");
     const fleetingFiles = this.plugin.app.vault.getMarkdownFiles().filter(
-      (f) => f.path.startsWith(this.plugin.settings.fleetingFolder + "/")
+      (f) => f.path.startsWith(fleetingFolder + "/")
     );
     if (fleetingFiles.length === 0) {
       container.createEl("p", { text: "Inbox is empty \u2014 no fleeting notes to process.", cls: "zk-empty" });
@@ -105,10 +171,11 @@ var FleetingNoteModal = class extends import_obsidian.Modal {
     contentEl.addClass("zk-modal");
     contentEl.createEl("h2", { text: "New Fleeting Note" });
     contentEl.createEl("p", { text: "Capture a quick thought \u2014 refine it later.", cls: "zk-modal-hint" });
-    let title = "";
     let content = "";
-    new import_obsidian.Setting(contentEl).setName("Title").addText((text) => {
-      text.setPlaceholder("What's the idea?").onChange((v) => title = v);
+    const titleSetting = new import_obsidian.Setting(contentEl).setName("Title");
+    const titleField = new TitleField(titleSetting.descEl.createEl("div"));
+    titleSetting.addText((text) => {
+      text.setPlaceholder("What's the idea?").onChange((v) => titleField.setRaw(v));
       text.inputEl.focus();
     });
     new import_obsidian.Setting(contentEl).setName("Note").addTextArea((area) => {
@@ -116,16 +183,17 @@ var FleetingNoteModal = class extends import_obsidian.Modal {
       area.inputEl.rows = 5;
       area.inputEl.addClass("zk-textarea");
     });
-    new import_obsidian.Setting(contentEl).addButton(
-      (btn) => btn.setButtonText("Capture").setCta().onClick(() => {
-        if (!title.trim()) {
-          new import_obsidian.Notice("Title is required.");
+    new import_obsidian.Setting(contentEl).addButton((btn) => {
+      btn.setButtonText("Capture").setCta().onClick(() => {
+        if (!titleField.isValid) {
+          new import_obsidian.Notice(titleField.invalidReason());
           return;
         }
-        this.onSubmit(title.trim(), content.trim());
+        this.onSubmit(titleField.value, content.trim());
         this.close();
-      })
-    );
+      });
+      titleField.bindSubmit(btn);
+    });
   }
   onClose() {
     this.contentEl.empty();
@@ -143,8 +211,10 @@ var LiteratureNoteModal = class extends import_obsidian.Modal {
     contentEl.createEl("h2", { text: "New Literature Note" });
     contentEl.createEl("p", { text: "Summarise a source in your own words.", cls: "zk-modal-hint" });
     const data = { title: "", author: "", source: "", year: "", summary: "", quotes: "" };
-    new import_obsidian.Setting(contentEl).setName("Title / Topic").addText((t) => {
-      t.setPlaceholder("e.g. How to Take Smart Notes").onChange((v) => data.title = v);
+    const titleSetting = new import_obsidian.Setting(contentEl).setName("Title / Topic");
+    const titleField = new TitleField(titleSetting.descEl.createEl("div"));
+    titleSetting.addText((t) => {
+      t.setPlaceholder("e.g. How to Take Smart Notes").onChange((v) => titleField.setRaw(v));
       t.inputEl.focus();
     });
     new import_obsidian.Setting(contentEl).setName("Author").addText((t) => t.setPlaceholder("e.g. S\xF6nke Ahrens").onChange((v) => data.author = v));
@@ -160,16 +230,18 @@ var LiteratureNoteModal = class extends import_obsidian.Modal {
       a.inputEl.rows = 3;
       a.inputEl.addClass("zk-textarea");
     });
-    new import_obsidian.Setting(contentEl).addButton(
-      (btn) => btn.setButtonText("Create Literature Note").setCta().onClick(() => {
-        if (!data.title.trim()) {
-          new import_obsidian.Notice("Title is required.");
+    new import_obsidian.Setting(contentEl).addButton((btn) => {
+      btn.setButtonText("Create Literature Note").setCta().onClick(() => {
+        if (!titleField.isValid) {
+          new import_obsidian.Notice(titleField.invalidReason());
           return;
         }
+        data.title = titleField.value;
         this.onSubmit(data);
         this.close();
-      })
-    );
+      });
+      titleField.bindSubmit(btn);
+    });
   }
   onClose() {
     this.contentEl.empty();
@@ -187,8 +259,10 @@ var PermanentNoteModal = class extends import_obsidian.Modal {
     contentEl.createEl("h2", { text: "New Permanent Note" });
     contentEl.createEl("p", { text: "One atomic idea, stated clearly.", cls: "zk-modal-hint" });
     const data = { title: "", idea: "", tags: "", links: "" };
-    new import_obsidian.Setting(contentEl).setName("Title (the idea in a phrase)").addText((t) => {
-      t.setPlaceholder("e.g. Writing to think clarifies reasoning").onChange((v) => data.title = v);
+    const titleSetting = new import_obsidian.Setting(contentEl).setName("Title (the idea in a phrase)");
+    const titleField = new TitleField(titleSetting.descEl.createEl("div"));
+    titleSetting.addText((t) => {
+      t.setPlaceholder("e.g. Writing to think clarifies reasoning").onChange((v) => titleField.setRaw(v));
       t.inputEl.focus();
     });
     new import_obsidian.Setting(contentEl).setName("The idea (full sentence)").addTextArea((a) => {
@@ -198,16 +272,18 @@ var PermanentNoteModal = class extends import_obsidian.Modal {
     });
     new import_obsidian.Setting(contentEl).setName("Tags").addText((t) => t.setPlaceholder("e.g. writing, cognition, learning").onChange((v) => data.tags = v));
     new import_obsidian.Setting(contentEl).setName("Related notes (links)").addText((t) => t.setPlaceholder("e.g. [[202405241030]], [[Writing clears thinking]]").onChange((v) => data.links = v));
-    new import_obsidian.Setting(contentEl).addButton(
-      (btn) => btn.setButtonText("Create Permanent Note").setCta().onClick(() => {
-        if (!data.title.trim()) {
-          new import_obsidian.Notice("Title is required.");
+    new import_obsidian.Setting(contentEl).addButton((btn) => {
+      btn.setButtonText("Create Permanent Note").setCta().onClick(() => {
+        if (!titleField.isValid) {
+          new import_obsidian.Notice(titleField.invalidReason());
           return;
         }
+        data.title = titleField.value;
         this.onSubmit(data);
         this.close();
-      })
-    );
+      });
+      titleField.bindSubmit(btn);
+    });
   }
   onClose() {
     this.contentEl.empty();
@@ -259,39 +335,86 @@ var ZettelkastenPlugin = class extends import_obsidian.Plugin {
       await this.createPermanentNote(data);
     }).open();
   }
+  /**
+   * Zettel ID for a new note. The configured format is user input, so strip
+   * anything that would be illegal once the ID becomes part of a file name.
+   */
   zettelId() {
-    return (0, import_obsidian.moment)().format(this.settings.idFormat);
+    const format = this.settings.idFormat.trim() || DEFAULT_SETTINGS.idFormat;
+    return sanitizeTitle((0, import_obsidian.moment)().format(format)) || (0, import_obsidian.moment)().format(DEFAULT_SETTINGS.idFormat);
+  }
+  /** Resolve a folder setting to a usable vault path, falling back to the default. */
+  folderPath(setting) {
+    return sanitizeFolderPath(this.settings[setting]) || DEFAULT_SETTINGS[setting];
   }
   async ensureFolder(path) {
-    if (!await this.app.vault.adapter.exists(path)) {
-      await this.app.vault.createFolder(path);
+    const normalized = (0, import_obsidian.normalizePath)(path);
+    const existing = this.app.vault.getAbstractFileByPath(normalized);
+    if (existing instanceof import_obsidian.TFolder)
+      return;
+    if (existing) {
+      throw new Error(`"${normalized}" already exists as a file, so it cannot be used as a folder.`);
+    }
+    try {
+      await this.app.vault.createFolder(normalized);
+    } catch (err) {
+      if (!this.app.vault.getAbstractFileByPath(normalized))
+        throw err;
+    }
+  }
+  /** Path in `folder` for `basename`, with a numeric suffix if the name is taken. */
+  uniquePath(folder, basename) {
+    const base = (0, import_obsidian.normalizePath)(`${folder}/${basename}`);
+    let candidate = `${base}.md`;
+    let counter = 2;
+    while (this.app.vault.getAbstractFileByPath(candidate)) {
+      candidate = `${base} (${counter++}).md`;
+    }
+    return candidate;
+  }
+  /** Create a note, reporting failures as a Notice instead of an unhandled rejection. */
+  async writeNote(folder, basename, body, label) {
+    try {
+      await this.ensureFolder(folder);
+      const file = await this.app.vault.create(this.uniquePath(folder, basename), body);
+      if (this.settings.autoOpenNote)
+        await this.app.workspace.openLinkText(file.path, "", false);
+      new import_obsidian.Notice(`${label} created: ${file.basename}`);
+      return file;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      new import_obsidian.Notice(`Could not create ${label.toLowerCase()}: ${message}`, 8e3);
+      console.error(`Zettelkasten: failed to create note in "${folder}"`, err);
+      return null;
     }
   }
   async createFleetingNote(title, content) {
-    await this.ensureFolder(this.settings.fleetingFolder);
+    const cleanTitle = sanitizeTitle(title);
+    if (!cleanTitle) {
+      new import_obsidian.Notice("Cannot create note: the title contains no usable characters.");
+      return null;
+    }
     const id = this.zettelId();
-    const filename = `${this.settings.fleetingFolder}/${id} ${title}.md`;
     const body = `---
 id: ${id}
-title: "${title}"
+title: ${yamlQuote(cleanTitle)}
 type: fleeting
 created: ${(0, import_obsidian.moment)().format("YYYY-MM-DD HH:mm")}
 tags:
-  - ${this.settings.inboxTag}
+  - ${sanitizeTag(this.settings.inboxTag) || DEFAULT_SETTINGS.inboxTag}
 ---
 
 ${content}
 `;
-    const file = await this.app.vault.create(filename, body);
-    if (this.settings.autoOpenNote)
-      await this.app.workspace.openLinkText(file.path, "", false);
-    new import_obsidian.Notice(`Fleeting note created: ${title}`);
-    return file;
+    return this.writeNote(this.folderPath("fleetingFolder"), `${id} ${cleanTitle}`, body, "Fleeting note");
   }
   async createLiteratureNote(data) {
-    await this.ensureFolder(this.settings.literatureFolder);
+    const cleanTitle = sanitizeTitle(data.title);
+    if (!cleanTitle) {
+      new import_obsidian.Notice("Cannot create note: the title contains no usable characters.");
+      return null;
+    }
     const id = this.zettelId();
-    const filename = `${this.settings.literatureFolder}/${id} ${data.title}.md`;
     const quotesSection = data.quotes.trim() ? `
 ## Quotes
 
@@ -299,11 +422,11 @@ ${data.quotes.split("\n").filter((l) => l.trim()).map((l) => `> ${l}`).join("\n\
 ` : "";
     const body = `---
 id: ${id}
-title: "${data.title}"
+title: ${yamlQuote(cleanTitle)}
 type: literature
-author: "${data.author}"
-source: "${data.source}"
-year: "${data.year}"
+author: ${yamlQuote(data.author)}
+source: ${yamlQuote(data.source)}
+year: ${yamlQuote(data.year)}
 created: ${(0, import_obsidian.moment)().format("YYYY-MM-DD HH:mm")}
 tags:
   - literature
@@ -318,17 +441,16 @@ ${quotesSection}
 _What does this mean for my thinking?_
 
 `;
-    const file = await this.app.vault.create(filename, body);
-    if (this.settings.autoOpenNote)
-      await this.app.workspace.openLinkText(file.path, "", false);
-    new import_obsidian.Notice(`Literature note created: ${data.title}`);
-    return file;
+    return this.writeNote(this.folderPath("literatureFolder"), `${id} ${cleanTitle}`, body, "Literature note");
   }
   async createPermanentNote(data) {
-    await this.ensureFolder(this.settings.permanentFolder);
+    const cleanTitle = sanitizeTitle(data.title);
+    if (!cleanTitle) {
+      new import_obsidian.Notice("Cannot create note: the title contains no usable characters.");
+      return null;
+    }
     const id = this.zettelId();
-    const filename = `${this.settings.permanentFolder}/${id} ${data.title}.md`;
-    const tags = data.tags.split(",").map((t) => `  - ${t.trim()}`).filter((t) => t.trim() !== "  -").join("\n");
+    const tags = data.tags.split(",").map((t) => sanitizeTag(t)).filter((t) => t.length > 0).map((t) => `  - ${t}`).join("\n");
     const links = data.links.trim() ? `
 ## Links
 
@@ -336,7 +458,7 @@ ${data.links}
 ` : "";
     const body = `---
 id: ${id}
-title: "${data.title}"
+title: ${yamlQuote(cleanTitle)}
 type: permanent
 created: ${(0, import_obsidian.moment)().format("YYYY-MM-DD HH:mm")}
 tags:
@@ -355,11 +477,7 @@ _Where does this idea come from? What supports it?_
 
 _What does this change or open up?_
 `;
-    const file = await this.app.vault.create(filename, body);
-    if (this.settings.autoOpenNote)
-      await this.app.workspace.openLinkText(file.path, "", false);
-    new import_obsidian.Notice(`Permanent note created: ${data.title}`);
-    return file;
+    return this.writeNote(this.folderPath("permanentFolder"), `${id} ${cleanTitle}`, body, "Permanent note");
   }
   // ─── Promotion ──────────────────────────────────────────────────────────
   async promoteFleetingToPermanent(file) {
@@ -375,8 +493,9 @@ _What does this change or open up?_
       tags: "permanent",
       links: `[[${file.basename}]]`
     };
-    await this.createPermanentNote(data);
-    new import_obsidian.Notice(`Promoted "${title}" to permanent note.`);
+    const created = await this.createPermanentNote(data);
+    if (created)
+      new import_obsidian.Notice(`Promoted "${title}" to permanent note.`);
   }
   async promoteFleetingToLiterature(file) {
     const titleMatch = file.basename.match(/^\d+ (.+)$/);
@@ -393,8 +512,9 @@ _What does this change or open up?_
       summary: noteBody,
       quotes: ""
     };
-    await this.createLiteratureNote(data);
-    new import_obsidian.Notice(`Promoted "${title}" to literature note.`);
+    const created = await this.createLiteratureNote(data);
+    if (created)
+      new import_obsidian.Notice(`Promoted "${title}" to literature note.`);
   }
   // ─── Inbox View ─────────────────────────────────────────────────────────
   async openInboxView() {
@@ -427,41 +547,77 @@ var ZettelkastenSettingTab = class extends import_obsidian.PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
     containerEl.createEl("h2", { text: "Zettelkasten Core" });
-    new import_obsidian.Setting(containerEl).setName("Fleeting notes folder").setDesc("Where quick captures land.").addText(
-      (t) => t.setPlaceholder("Zettelkasten/Fleeting").setValue(this.plugin.settings.fleetingFolder).onChange(async (v) => {
-        this.plugin.settings.fleetingFolder = v;
-        await this.plugin.saveSettings();
-      })
-    );
-    new import_obsidian.Setting(containerEl).setName("Literature notes folder").setDesc("Where source summaries live.").addText(
-      (t) => t.setPlaceholder("Zettelkasten/Literature").setValue(this.plugin.settings.literatureFolder).onChange(async (v) => {
-        this.plugin.settings.literatureFolder = v;
-        await this.plugin.saveSettings();
-      })
-    );
-    new import_obsidian.Setting(containerEl).setName("Permanent notes folder").setDesc("Where atomic ideas live.").addText(
-      (t) => t.setPlaceholder("Zettelkasten/Permanent").setValue(this.plugin.settings.permanentFolder).onChange(async (v) => {
-        this.plugin.settings.permanentFolder = v;
-        await this.plugin.saveSettings();
-      })
-    );
-    new import_obsidian.Setting(containerEl).setName("Zettel ID format").setDesc("Moment.js format for auto-generated IDs. Default: YYYYMMDDHHmm").addText(
+    this.addFolderSetting("Fleeting notes folder", "Where quick captures land.", "fleetingFolder");
+    this.addFolderSetting("Literature notes folder", "Where source summaries live.", "literatureFolder");
+    this.addFolderSetting("Permanent notes folder", "Where atomic ideas live.", "permanentFolder");
+    const idSetting = new import_obsidian.Setting(containerEl).setName("Zettel ID format").setDesc("Moment.js format for auto-generated IDs. Default: YYYYMMDDHHmm");
+    const idHint = idSetting.descEl.createEl("div", { cls: "zk-validation" });
+    const showIdHint = (raw) => {
+      const id = sanitizeTitle((0, import_obsidian.moment)().format(raw.trim() || DEFAULT_SETTINGS.idFormat));
+      if (!id) {
+        idHint.setText(`This format yields no usable ID \u2014 ${DEFAULT_SETTINGS.idFormat} will be used instead.`);
+        idHint.addClass("zk-validation-error");
+        return;
+      }
+      idHint.removeClass("zk-validation-error");
+      idHint.setText(`Current ID would be: ${id}`);
+    };
+    idSetting.addText(
       (t) => t.setPlaceholder("YYYYMMDDHHmm").setValue(this.plugin.settings.idFormat).onChange(async (v) => {
         this.plugin.settings.idFormat = v;
+        showIdHint(v);
         await this.plugin.saveSettings();
       })
     );
+    showIdHint(this.plugin.settings.idFormat);
     new import_obsidian.Setting(containerEl).setName("Auto-open new notes").setDesc("Open the note immediately after creating it.").addToggle(
       (t) => t.setValue(this.plugin.settings.autoOpenNote).onChange(async (v) => {
         this.plugin.settings.autoOpenNote = v;
         await this.plugin.saveSettings();
       })
     );
-    new import_obsidian.Setting(containerEl).setName("Inbox tag").setDesc("Tag applied to fleeting notes (marks them as unprocessed).").addText(
+    const tagSetting = new import_obsidian.Setting(containerEl).setName("Inbox tag").setDesc("Tag applied to fleeting notes (marks them as unprocessed).");
+    const tagHint = tagSetting.descEl.createEl("div", { cls: "zk-validation" });
+    const showTagHint = (raw) => {
+      const tag = sanitizeTag(raw);
+      if (!tag) {
+        tagHint.setText(`Not a usable tag \u2014 "${DEFAULT_SETTINGS.inboxTag}" will be used instead.`);
+        tagHint.addClass("zk-validation-error");
+        return;
+      }
+      tagHint.removeClass("zk-validation-error");
+      tagHint.setText(tag === raw.trim() ? "" : `Will be written as: ${tag}`);
+    };
+    tagSetting.addText(
       (t) => t.setPlaceholder("inbox").setValue(this.plugin.settings.inboxTag).onChange(async (v) => {
         this.plugin.settings.inboxTag = v;
+        showTagHint(v);
         await this.plugin.saveSettings();
       })
     );
+    showTagHint(this.plugin.settings.inboxTag);
+  }
+  /** Folder setting with live feedback about the path that will actually be used. */
+  addFolderSetting(name, desc, key) {
+    const setting = new import_obsidian.Setting(this.containerEl).setName(name).setDesc(desc);
+    const hint = setting.descEl.createEl("div", { cls: "zk-validation" });
+    const showHint = (raw) => {
+      const resolved = sanitizeFolderPath(raw);
+      if (!resolved) {
+        hint.setText(`Not a usable folder path \u2014 notes will go to ${DEFAULT_SETTINGS[key]}`);
+        hint.addClass("zk-validation-error");
+        return;
+      }
+      hint.removeClass("zk-validation-error");
+      hint.setText(resolved === raw.trim() ? "" : `Notes will go to: ${resolved}`);
+    };
+    setting.addText(
+      (t) => t.setPlaceholder(DEFAULT_SETTINGS[key]).setValue(this.plugin.settings[key]).onChange(async (v) => {
+        this.plugin.settings[key] = v;
+        showHint(v);
+        await this.plugin.saveSettings();
+      })
+    );
+    showHint(this.plugin.settings[key]);
   }
 };

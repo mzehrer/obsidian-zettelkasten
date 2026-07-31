@@ -115,3 +115,19 @@
 	width: 100%;
 	resize: vertical;
 }
+
+/* Inline validation feedback (modals and settings) */
+.zk-validation:empty {
+	display: none;
+}
+
+.zk-validation {
+	margin-top: 4px;
+	font-size: 0.85em;
+	color: var(--text-muted);
+	word-break: break-word;
+}
+
+.zk-validation-error {
+	color: var(--text-error);
+}
